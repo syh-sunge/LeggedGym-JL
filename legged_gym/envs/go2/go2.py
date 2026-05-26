@@ -36,7 +36,9 @@ class GO2(LeggedRobot):
         # print(f"default dof pos: {self.simulator.default_dof_pos}")
         # print(f"dof vel: {self.simulator.dof_vel}")
         # print(f"actions: {self.actions}")
+        base_lin_vel_obs = torch.zeros_like(self.simulator.base_lin_vel)
         self.obs_buf = torch.cat((
+                                base_lin_vel_obs,                                             # 3 unavailable in deployment
                                 self.commands[:, :3] * self.commands_scale,                   # 3
                                 self.simulator.projected_gravity,                             # 3
                                 self.simulator.base_ang_vel * self.obs_scales.ang_vel,        # 3
@@ -95,18 +97,30 @@ class GO2(LeggedRobot):
         self.add_noise = self.cfg.noise.add_noise
         noise_scales = self.cfg.noise.noise_scales
         noise_level = self.cfg.noise.noise_level
-        noise_vec[:3] = 0.  # commands
-        noise_vec[3:6] = noise_scales.gravity * noise_level
-        noise_vec[6:9] = noise_scales.ang_vel * \
+        noise_vec[:3] = 0.  # base linear velocity is zero-filled for deployment
+        noise_vec[3:6] = 0.  # commands
+        noise_vec[6:9] = noise_scales.gravity * noise_level
+        noise_vec[9:12] = noise_scales.ang_vel * \
             noise_level * self.obs_scales.ang_vel
-        noise_vec[9:21] = noise_scales.dof_pos * \
+        noise_vec[12:24] = noise_scales.dof_pos * \
             noise_level * self.obs_scales.dof_pos
-        noise_vec[21:33] = noise_scales.dof_vel * \
+        noise_vec[24:36] = noise_scales.dof_vel * \
             noise_level * self.obs_scales.dof_vel
-        noise_vec[33:45] = 0.  # previous actions
+        noise_vec[36:48] = 0.  # previous actions
         if self.cfg.terrain.measure_heights:
             noise_vec[48:235] = noise_scales.height_measurements * noise_level * self.obs_scales.height_measurements
         return noise_vec
+
+    def _reward_calf_extension(self):
+        calf_joint_indices = [2, 5, 8, 11]
+        calf_pos = self.simulator.dof_pos[:, calf_joint_indices]
+        return torch.sum(
+            torch.square(torch.clip(calf_pos - self.cfg.rewards.calf_extension_limit, min=0.0)),
+            dim=1,
+        )
+
+    def _reward_action_magnitude(self):
+        return torch.sum(torch.square(self.actions), dim=1)
     
     def _reset_root_states(self, env_ids):
         # base pos

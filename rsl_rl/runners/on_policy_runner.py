@@ -186,6 +186,9 @@ class OnPolicyRunner:
                 self.alg.compute_returns(critic_obs)
             
             mean_value_loss, mean_surrogate_loss = self.alg.update()
+            mean_danger_score = self.alg.mean_danger_score
+            mean_dynamic_std = self.alg.mean_dynamic_std
+            mean_lambda = self.alg.mean_lambda
             stop = time.time()
             learn_time = stop - start
             if self.log_dir is not None:
@@ -208,7 +211,7 @@ class OnPolicyRunner:
         if self.log_dir is not None and self.writer is None:
             if self.sync_wandb:
                 wandb.init(
-                    project="LeggedGym-Ex",
+                    project="LeggedGym-JL",
                     name=self.wandb_run_name,
                     sync_tensorboard=True,
                     config=self.all_cfg,
@@ -258,6 +261,9 @@ class OnPolicyRunner:
         self.writer.add_scalar('Loss/surrogate', locs['mean_surrogate_loss'], locs['it'])
         self.writer.add_scalar('Loss/learning_rate', self.alg.learning_rate, locs['it'])
         self.writer.add_scalar('Policy/mean_noise_std', mean_std.item(), locs['it'])
+        self.writer.add_scalar('Danger/mean_danger_score', locs['mean_danger_score'], locs['it'])
+        self.writer.add_scalar('Danger/mean_dynamic_std', locs['mean_dynamic_std'], locs['it'])
+        self.writer.add_scalar('Danger/lagrangian_multiplier', locs['mean_lambda'], locs['it'])
         self.writer.add_scalar('Perf/total_fps', fps, locs['it'])
         self.writer.add_scalar('Perf/collection time', locs['collection_time'], locs['it'])
         self.writer.add_scalar('Perf/learning_time', locs['learn_time'], locs['it'])
@@ -277,6 +283,9 @@ class OnPolicyRunner:
                           f"""{'Value function loss:':>{pad}} {locs['mean_value_loss']:.4f}\n"""
                           f"""{'Surrogate loss:':>{pad}} {locs['mean_surrogate_loss']:.4f}\n"""
                           f"""{'Mean action noise std:':>{pad}} {mean_std.item():.2f}\n"""
+                          f"""{'Mean danger score:':>{pad}} {locs['mean_danger_score']:.4f}\n"""
+                          f"""{'Mean dynamic std:':>{pad}} {locs['mean_dynamic_std']:.2f}\n"""
+                          f"""{'Lagrangian multiplier:':>{pad}} {locs['mean_lambda']:.4f}\n"""
                           f"""{'Mean reward:':>{pad}} {statistics.mean(locs['rewbuffer']):.2f}\n"""
                           f"""{'Mean episode length:':>{pad}} {statistics.mean(locs['lenbuffer']):.2f}\n""")
         else:
@@ -286,7 +295,10 @@ class OnPolicyRunner:
                             'collection_time']:.3f}s, learning {locs['learn_time']:.3f}s)\n"""
                           f"""{'Value function loss:':>{pad}} {locs['mean_value_loss']:.4f}\n"""
                           f"""{'Surrogate loss:':>{pad}} {locs['mean_surrogate_loss']:.4f}\n"""
-                          f"""{'Mean action noise std:':>{pad}} {mean_std.item():.2f}\n""")
+                          f"""{'Mean action noise std:':>{pad}} {mean_std.item():.2f}\n"""
+                          f"""{'Mean danger score:':>{pad}} {locs['mean_danger_score']:.4f}\n"""
+                          f"""{'Mean dynamic std:':>{pad}} {locs['mean_dynamic_std']:.2f}\n"""
+                          f"""{'Lagrangian multiplier:':>{pad}} {locs['mean_lambda']:.4f}\n""")
 
         log_string += ep_string
         log_string += (f"""{'-' * width}\n"""

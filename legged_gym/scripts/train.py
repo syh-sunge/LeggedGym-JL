@@ -3,6 +3,7 @@ import os
 
 from legged_gym import *
 from legged_gym.envs import *
+# task_registry作用 创建env和ppo
 from legged_gym.utils import get_args, task_registry
 import shutil
 

@@ -79,6 +79,7 @@ def override_configs(env_cfg, args, task_type):
         
         
     env_cfg.env.debug = True
+    env_cfg.noise.add_noise = False  # disable obs noise during play for deterministic behavior
     env_cfg.commands.zero_cmd_prob = 0.0 # for testing, use non-zero commands all the time
     env_cfg.commands.ranges.lin_vel_x = [0.5, 0.5]
     env_cfg.commands.ranges.lin_vel_y = [0.0, 0.0]
@@ -274,8 +275,8 @@ def play(args):
     policy = ppo_runner.get_inference_policy(device=env.device)
     
     # export policy as a jit module (used to run it from C++ or python)
-    path = os.path.join(LEGGED_GYM_ROOT_DIR, 'logs', train_cfg.runner.experiment_name, 
-                            train_cfg.runner.load_run, 'exported')
+    # 把最后的 str(args.run) 换成 str(args.load_run)
+    path = os.path.join(LEGGED_GYM_ROOT_DIR, 'logs', train_cfg.runner.experiment_name, str(args.load_run))
     export_policy(ppo_runner, path, args, env_cfg, train_cfg, task_type)
 
     interaction_loop(env, policy, args, task_type)

@@ -28,6 +28,13 @@
 #
 # Copyright (c) 2021 ETH Zurich, Nikita Rudin
 
+# 总结：数据流是怎么走的？
+# 输入：机器人现在的姿态 obs。
+# Actor：obs  神经网络  动作均值 mean。
+# Noise：mean + std 随机采样  最终发给电机的指令 action。实现了rl的探索
+# Critic：obs  神经网络  分数 V。
+# 训练过程：如果 V 变高了，就奖励刚才产生这个 action 的神经网络参数。
+
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -35,6 +42,7 @@ import torch
 import torch.nn as nn
 from torch.distributions import Normal
 from torch.nn.modules import rnn
+
 
 class ActorCritic(nn.Module):
     is_recurrent: bool = False
@@ -60,7 +68,9 @@ class ActorCritic(nn.Module):
         mlp_input_dim_a = num_actor_obs
         mlp_input_dim_c = num_critic_obs
 
-        # Policy
+        # =====================================================================
+        # 1. Actor 网络 (负责输出期望动作 mean)
+        # =====================================================================
         actor_layers = []
         actor_layers.append(nn.Linear(mlp_input_dim_a, actor_hidden_dims[0]))
         actor_layers.append(activation)
@@ -73,7 +83,9 @@ class ActorCritic(nn.Module):
         actor_layers.append(nn.Hardtanh(max_val=clip_actions, min_val=-clip_actions))
         self.actor = nn.Sequential(*actor_layers)
 
-        # Value function
+        # =====================================================================
+        # 2. Critic 网络 (负责输出状态估值 V)
+        # =====================================================================
         critic_layers = []
         critic_layers.append(nn.Linear(mlp_input_dim_c, critic_hidden_dims[0]))
         critic_layers.append(activation)
@@ -85,25 +97,32 @@ class ActorCritic(nn.Module):
                 critic_layers.append(activation)
         self.critic = nn.Sequential(*critic_layers)
 
-        print(f"Actor MLP: {self.actor}")
-        print(f"Critic MLP: {self.critic}")
-
-        # Action noise
-        self.std: nn.Parameter = nn.Parameter(init_noise_std * torch.ones(num_actions))
+        # =====================================================================
+        # [专利核心代码 1]：微观防爆 - 态势感知与危险评估网络 (Danger Evaluator)
+        # =====================================================================
+        self.danger_evaluator = nn.Sequential(
+            nn.Linear(mlp_input_dim_a, 64),
+            nn.ELU(),
+            nn.Linear(64, num_actions),
+            nn.Sigmoid()  # 强行压缩到 [0, 1]，代表当前每个关节的危险概率
+        )
+        
+        # 基础探索方差 (取代原本固定的 self.std)
+        self.base_std = nn.Parameter(init_noise_std * torch.ones(num_actions))
         self.distribution: Optional[Normal] = None
-        # disable args validation for speedup
         Normal.set_default_validate_args = False
         
-        # seems that we get better performance without init
-        # self.init_memory_weights(self.memory_a, 0.001, 0.)
-        # self.init_memory_weights(self.memory_c, 0.001, 0.)
+        # 压缩系数：最高压缩掉 50% 的方差，给初期的狗子留点探索的活路
+        self.compression_factor = 0.2
+
+        print(f"Actor MLP: {self.actor}")
+        print(f"Critic MLP: {self.critic}")
+        print(f"Danger Evaluator: {self.danger_evaluator}")
 
     @staticmethod
-    # not used at the moment
     def init_weights(sequential: nn.Sequential, scales: List[float]) -> None:
         [torch.nn.init.orthogonal_(module.weight, gain=scales[idx]) for idx, module in
          enumerate(mod for mod in sequential if isinstance(mod, nn.Linear))]
-
 
     def reset(self, dones: Optional[torch.Tensor] = None) -> None:
         pass
@@ -122,10 +141,25 @@ class ActorCritic(nn.Module):
     @property
     def entropy(self) -> torch.Tensor:
         return self.distribution.entropy().sum(dim=-1)
+    
+    @property
+    def std(self) -> torch.Tensor:
+        return self.base_std
 
+    # =====================================================================
+    # [专利核心代码 2]：雅可比流形方差投影 (动态生成方差)
+    # =====================================================================
     def update_distribution(self, observations: torch.Tensor) -> None:
         mean = self.actor(observations)
-        self.distribution = Normal(mean, mean*0. + self.std)
+        
+        # 1. 评估危险指数
+        danger_scores = self.danger_evaluator(observations)
+        
+        # 2. 动态压缩方差 (增加 clamp 防止方差过小导致 NaN 崩溃)
+        dynamic_std = torch.clamp(self.base_std * (1.0 - self.compression_factor * danger_scores.detach()), min=0.05)
+        
+        # 3. 生成属于当前状态的专属高斯分布
+        self.distribution = Normal(mean, mean*0. + dynamic_std)
 
     def act(self, observations: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         self.update_distribution(observations)

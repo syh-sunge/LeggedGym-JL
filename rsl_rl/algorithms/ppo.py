@@ -1,32 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2021 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-# 
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions are met:
-#
-# 1. Redistributions of source code must retain the above copyright notice, this
-# list of conditions and the following disclaimer.
-#
-# 2. Redistributions in binary form must reproduce the above copyright notice,
-# this list of conditions and the following disclaimer in the documentation
-# and/or other materials provided with the distribution.
-#
-# 3. Neither the name of the copyright holder nor the names of its
-# contributors may be used to endorse or promote products derived from
-# this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-# DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-# FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-# DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-# SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-# OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-#
-# Copyright (c) 2021 ETH Zurich, Nikita Rudin
 
 from __future__ import annotations
 
@@ -35,31 +8,27 @@ from typing import Any, Dict, Generator, Iterator, List, Optional, Tuple, Union
 import torch
 import torch.nn as nn
 import torch.optim as optim
+import torch.nn.functional as F
 
 from rsl_rl.algorithms.base_algorithm import BaseAlgorithm
 from rsl_rl.modules import ActorCritic
 from rsl_rl.storage import RolloutStorage
 
-
 # Type aliases for clarity
 DeviceType = Union[str, torch.device]
-ActorCriticType = ActorCritic  # Can be extended for variants like ActorCriticTS
-StorageType = RolloutStorage  # Can be extended for variants like RolloutStorageTS
-
+ActorCriticType = ActorCritic  
+StorageType = RolloutStorage  
 
 class PPO(BaseAlgorithm):
     """Proximal Policy Optimization algorithm.
-    
     Supports both standard PPO and SPO (Simple Policy Optimization) modes.
     """
     
-    # Core components
     actor_critic: ActorCriticType
     storage: Optional[StorageType]
     optimizer: optim.Optimizer
     transition: RolloutStorage.Transition
     
-    # Hyperparameters
     clip_param: float
     num_learning_epochs: int
     num_mini_batches: int
@@ -70,13 +39,10 @@ class PPO(BaseAlgorithm):
     max_grad_norm: float
     use_clipped_value_loss: bool
     
-    # Learning rate scheduling
     desired_kl: Optional[float]
     schedule: str
     learning_rate: float
     use_spo: bool
-    
-    # Device
     device: DeviceType
     
     def __init__(
@@ -99,20 +65,23 @@ class PPO(BaseAlgorithm):
     ) -> None:
 
         self.device = device
-
         self.desired_kl = desired_kl
         self.schedule = schedule
         self.learning_rate = learning_rate
-        self.use_spo = use_spo  # SPO (Simple Policy Optimization), refer to https://arxiv.org/abs/2401.16025
+        self.use_spo = use_spo  
 
-        # PPO components
         self.actor_critic = actor_critic
         self.actor_critic.to(self.device)
-        self.storage = None  # initialized later
-        self.optimizer = optim.Adam(self.actor_critic.parameters(), lr=learning_rate)
+        self.storage = None
+
+        # Main optimizer: actor, critic, and base_std only (NOT danger_evaluator)
+        self.optimizer = optim.Adam([
+            {'params': self.actor_critic.actor.parameters()},
+            {'params': self.actor_critic.critic.parameters()},
+            {'params': [self.actor_critic.base_std]},
+        ], lr=learning_rate)
         self.transition = RolloutStorage.Transition()
 
-        # PPO parameters
         self.clip_param = clip_param
         self.num_learning_epochs = num_learning_epochs
         self.num_mini_batches = num_mini_batches
@@ -123,6 +92,21 @@ class PPO(BaseAlgorithm):
         self.max_grad_norm = max_grad_norm
         self.use_clipped_value_loss = use_clipped_value_loss
 
+        # =====================================================================
+        # [专利核心代码 3]：宏观法官 - 初始化拉格朗日乘子
+        # =====================================================================
+        self.lambda_danger = nn.Parameter(torch.tensor(0.0), requires_grad=True)
+        # 降学习率：防止罚单涨得太快淹没奖励
+        self.lambda_optimizer = optim.Adam([self.lambda_danger], lr=1e-4)
+
+        # 安全红线：平均危险指数绝不允许超过 0.2 (20%)
+        self.danger_limit = 0.2
+
+        # danger_evaluator uses its own optimizer to avoid gradient clipping interference with actor/critic
+        self.danger_optimizer = optim.Adam(
+            self.actor_critic.danger_evaluator.parameters(), lr=learning_rate
+        )
+
     def init_storage(
         self,
         num_envs: int,
@@ -131,15 +115,6 @@ class PPO(BaseAlgorithm):
         critic_obs_shape: Tuple[int, ...],
         action_shape: Tuple[int, ...],
     ) -> None:
-        """Initialize the rollout storage.
-        
-        Args:
-            num_envs: Number of parallel environments
-            num_transitions_per_env: Number of steps to store per environment
-            actor_obs_shape: Shape of actor observations
-            critic_obs_shape: Shape of critic observations
-            action_shape: Shape of actions
-        """
         self.storage = RolloutStorage(
             num_envs, num_transitions_per_env, actor_obs_shape, 
             critic_obs_shape, action_shape, self.device
@@ -152,24 +127,14 @@ class PPO(BaseAlgorithm):
         self.actor_critic.train()
 
     def act(self, obs: torch.Tensor, critic_obs: torch.Tensor) -> torch.Tensor:
-        """Compute actions for given observations.
-        
-        Args:
-            obs: Actor observations. Shape: [num_envs, obs_dim]
-            critic_obs: Critic observations. Shape: [num_envs, critic_obs_dim]
-            
-        Returns:
-            actions: Sampled actions. Shape: [num_envs, action_dim]
-        """
         if self.actor_critic.is_recurrent:
             self.transition.hidden_states = self.actor_critic.get_hidden_states()
-        # Compute the actions and values
         self.transition.actions = self.actor_critic.act(obs).detach()
         self.transition.values = self.actor_critic.evaluate(critic_obs).detach()
+
         self.transition.actions_log_prob = self.actor_critic.get_actions_log_prob(self.transition.actions).detach()
         self.transition.action_mean = self.actor_critic.action_mean.detach()
         self.transition.action_sigma = self.actor_critic.action_std.detach()
-        # need to record obs and critic_obs before env.step()
         self.transition.observations = obs
         self.transition.critic_observations = critic_obs
         return self.transition.actions
@@ -180,77 +145,90 @@ class PPO(BaseAlgorithm):
         dones: torch.Tensor, 
         infos: Dict[str, Any]
     ) -> None:
-        """Process environment step results.
-        
-        Args:
-            rewards: Rewards from environment. Shape: [num_envs]
-            dones: Done flags. Shape: [num_envs]
-            infos: Info dict, may contain 'time_outs' for bootstrapping
-        """
         self.transition.rewards = rewards.clone()
         self.transition.dones = dones
-        # Bootstrapping on time outs
         if 'time_outs' in infos:
             self.transition.rewards += self.gamma * torch.squeeze(
                 self.transition.values * infos['time_outs'].unsqueeze(1).to(self.device), 1
             )
 
-        # Record the transition
-        assert self.storage is not None  # storage is initialized in init_storage()
+        assert self.storage is not None  
         self.storage.add_transitions(self.transition)
         self.transition.clear()
         self.actor_critic.reset(dones)
     
     def compute_returns(self, last_critic_obs: torch.Tensor) -> None:
-        """Compute returns and advantages using GAE.
-        
-        Args:
-            last_critic_obs: Final critic observations for bootstrapping. Shape: [num_envs, critic_obs_dim]
-        """
-        # 'last' here means 'final' in the rollout storage
-        assert self.storage is not None  # storage is initialized in init_storage()
+        assert self.storage is not None  
         last_values = self.actor_critic.evaluate(last_critic_obs).detach()
         self.storage.compute_returns(last_values, self.gamma, self.lam)
 
     def update(self) -> Tuple[float, float]:
-        """Update policy using collected experiences.
-        
-        Returns:
-            mean_value_loss: Average value function loss
-            mean_surrogate_loss: Average surrogate loss
-        """
-        assert self.storage is not None  # storage is initialized in init_storage()
+        assert self.storage is not None
         mean_value_loss = 0.0
         mean_surrogate_loss = 0.0
+        mean_lambda = 0.0
+        mean_danger_score = 0.0
+        mean_dynamic_std = 0.0
+
         generator = self._get_data_generator()
         for obs_batch, critic_obs_batch, actions_batch, target_values_batch, advantages_batch, returns_batch, old_actions_log_prob_batch, \
             old_mu_batch, old_sigma_batch, hid_states_batch, masks_batch in generator:
 
-            loss, surrogate_loss, value_loss = self._compute_rl_loss(
-                obs_batch, critic_obs_batch, actions_batch, target_values_batch, 
-                advantages_batch, returns_batch, old_actions_log_prob_batch, 
+            rl_loss, danger_loss, surrogate_loss, value_loss, constraint_penalty, violation, danger_score, dynamic_std = self._compute_rl_loss(
+                obs_batch, critic_obs_batch, actions_batch, target_values_batch,
+                advantages_batch, returns_batch, old_actions_log_prob_batch,
                 old_mu_batch, old_sigma_batch, hid_states_batch, masks_batch
             )
 
-            # Gradient step
+            # =====================================================================
+            # [专利核心代码 4]：交替优化 (大脑更新 vs 法官更新 vs 占卜更新)
+            # =====================================================================
+            # 阶段 A：更新大脑网络 (Actor & Critic)，不含 danger_evaluator
             self.optimizer.zero_grad()
-            loss.backward()
-            nn.utils.clip_grad_norm_(self.actor_critic.parameters(), self.max_grad_norm)
+            rl_loss.backward()
+            nn.utils.clip_grad_norm_(self.actor_critic.actor.parameters(), self.max_grad_norm)
+            nn.utils.clip_grad_norm_(self.actor_critic.critic.parameters(), self.max_grad_norm)
+            nn.utils.clip_grad_norm_([self.actor_critic.base_std], self.max_grad_norm)
             self.optimizer.step()
+
+            # 阶段 B：独立更新 danger_evaluator，避免梯度截断干扰 actor/critic
+            self.danger_optimizer.zero_grad()
+            danger_loss.backward()
+            nn.utils.clip_grad_norm_(self.actor_critic.danger_evaluator.parameters(), self.max_grad_norm)
+            self.danger_optimizer.step()
+
+            # 阶段 C：更新拉格朗日乘子 (Dual Ascent 对偶上升)
+            self.lambda_optimizer.zero_grad()
+            current_lambda = F.softplus(self.lambda_danger)
+            lambda_loss = -(current_lambda * violation.detach())
+            lambda_loss.backward()
+
+            # 强行给法官加限制：梯度截断 + 上限截断
+            nn.utils.clip_grad_norm_([self.lambda_danger], 1.0)
+            self.lambda_optimizer.step()
+            self.lambda_danger.data = torch.clamp(self.lambda_danger.data, max=3.0)
 
             mean_value_loss += value_loss.item()
             mean_surrogate_loss += surrogate_loss.item()
+            mean_lambda += current_lambda.item()
+            mean_danger_score += danger_score.item()
+            mean_dynamic_std += dynamic_std.item()
 
         num_updates = self.num_learning_epochs * self.num_mini_batches
         mean_value_loss /= num_updates
         mean_surrogate_loss /= num_updates
         self.storage.clear()
 
+        self.mean_lambda = mean_lambda / num_updates
+        self.mean_danger_score = mean_danger_score / num_updates
+        self.mean_dynamic_std = mean_dynamic_std / num_updates
+
+        print(f"Current Lagrangian Multiplier: {self.mean_lambda:.4f}")
+
         return mean_value_loss, mean_surrogate_loss
-    
+
     def _get_data_generator(self) -> Iterator[Tuple]:
-        """Get the appropriate data generator based on network type."""
-        assert self.storage is not None  # storage is initialized in init_storage()
+        assert self.storage is not None  
         if self.actor_critic.is_recurrent:
             generator = self.storage.reccurent_mini_batch_generator(
                 self.num_mini_batches, self.num_learning_epochs
@@ -274,12 +252,8 @@ class PPO(BaseAlgorithm):
         old_sigma_batch: torch.Tensor,
         hid_states_batch: Tuple[Optional[torch.Tensor], Optional[torch.Tensor]],
         masks_batch: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute the RL loss for a single mini-batch.
-        
-        Returns:
-            Tuple of (total_loss, surrogate_loss, value_loss)
-        """
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+
         self.actor_critic.act(obs_batch, masks=masks_batch, hidden_states=hid_states_batch[0])
         actions_log_prob_batch = self.actor_critic.get_actions_log_prob(actions_batch)
         value_batch = self.actor_critic.evaluate(
@@ -291,29 +265,51 @@ class PPO(BaseAlgorithm):
 
         self._adjust_learning_rate(sigma_batch, old_sigma_batch, mu_batch, old_mu_batch)
 
-        # Surrogate loss
         ratio = torch.exp(actions_log_prob_batch - torch.squeeze(old_actions_log_prob_batch))
         surrogate_loss = self._compute_surrogate_loss(ratio, advantages_batch)
-
-        # Value function loss
         value_loss = self._compute_value_function_loss(value_batch, returns_batch, target_values_batch)
 
-        loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy_batch.mean()
-        
-        return loss, surrogate_loss, value_loss
+        # =====================================================================
+        # 赋予占卜网络真实的物理监督信号 (独立于 actor/critic 训练)
+        # =====================================================================
+
+        # 1. 提取真实的物理位姿极限偏差 (观测布局: ... dof_pos dof_vel actions)
+        num_actions = actions_batch.shape[1]
+        dof_pos_start = obs_batch.shape[1] - 3 * num_actions
+        dof_pos_obs = obs_batch[:, dof_pos_start:dof_pos_start + num_actions]
+        target_danger = torch.clamp(torch.abs(dof_pos_obs) - 1.5, 0.0, 1.0).detach()
+
+        # 2. 网络评估
+        danger_scores = self.actor_critic.danger_evaluator(obs_batch)
+
+        # 3. 逼迫网络学会真正的危险 (MSE)
+        danger_loss = F.mse_loss(danger_scores, target_danger)
+
+        # 4. 基于真实越界算罚金
+        mean_danger = target_danger.mean()
+        violation = mean_danger - self.danger_limit
+
+        current_lambda = F.softplus(self.lambda_danger)
+        constraint_penalty = current_lambda.detach() * violation * 0.01
+
+        # 5. RL loss (不含 danger_loss，danger_loss 由独立 optimizer 处理)
+        rl_loss = (surrogate_loss
+                   + self.value_loss_coef * value_loss
+                   - self.entropy_coef * entropy_batch.mean()
+                   + constraint_penalty)
+
+        mean_danger_score = danger_scores.mean().detach()
+        mean_dynamic_std = sigma_batch.mean().detach()
+
+        return rl_loss, danger_loss, surrogate_loss, value_loss, constraint_penalty, violation, mean_danger_score, mean_dynamic_std
     
-    def _compute_surrogate_loss(
-        self, 
-        ratio: torch.Tensor, 
-        advantages: torch.Tensor
-    ) -> torch.Tensor:
-        """Compute the PPO or SPO surrogate loss."""
-        if self.use_spo:  # simple policy optimization
+    def _compute_surrogate_loss(self, ratio: torch.Tensor, advantages: torch.Tensor) -> torch.Tensor:
+        if self.use_spo:  
             surrogate_loss = -(
                 torch.squeeze(advantages) * ratio -
                 torch.abs(torch.squeeze(advantages)) * torch.pow(ratio - 1.0, 2) / (2.0 * self.clip_param)
             ).mean()
-        else:  # proximal policy optimization
+        else:  
             surrogate = -torch.squeeze(advantages) * ratio
             surrogate_clipped = -torch.squeeze(advantages) * torch.clamp(
                 ratio, 1.0 - self.clip_param, 1.0 + self.clip_param
@@ -328,7 +324,6 @@ class PPO(BaseAlgorithm):
         mu_batch: torch.Tensor,
         old_mu_batch: torch.Tensor,
     ) -> None:
-        """Adjust learning rate based on KL divergence for adaptive scheduling."""
         if self.desired_kl is not None and self.schedule == 'adaptive':
             with torch.inference_mode():
                 kl = torch.sum(
@@ -348,11 +343,10 @@ class PPO(BaseAlgorithm):
     
     def _compute_value_function_loss(
         self,
-        value_batch: torch.Tensor,
-        returns_batch: torch.Tensor,
-        target_values_batch: torch.Tensor,
+        value_batch: torch.Tensor, 
+        returns_batch: torch.Tensor, 
+        target_values_batch: torch.Tensor,  
     ) -> torch.Tensor:
-        """Compute the value function loss."""
         if self.use_clipped_value_loss:
             value_clipped = target_values_batch + (value_batch - target_values_batch).clamp(
                 -self.clip_param, self.clip_param

@@ -129,8 +129,8 @@ def get_args():
     
     parser = argparse.ArgumentParser(
         formatter_class=formatter_class,
-        description="LeggedGym-Ex - Train legged robots with reinforcement learning",
-        epilog="For more information, visit: https://github.com/lupinjia/LeggedGym-Ex"
+        description="LeggedGym-JL - Train legged robots with reinforcement learning",
+        epilog="For more information, see the local project README."
     )
     parser.add_argument('--task',           type=str, default='go2', help="task name")
     parser.add_argument('--headless',       action='store_true', default=False, help="enable visualization by default")
@@ -166,7 +166,8 @@ class PolicyExporter(torch.nn.Module):
     
     def export(self, path, env_cfg, export_onnx=False, train_cfg=None):
         os.makedirs(path, exist_ok=True)
-        filename = train_cfg.runner.load_run + "_ite" + str(train_cfg.runner.checkpoint) + ".pt"
+        #        filename = train_cfg.runner.load_run + "_ite" + str(train_cfg.runner.checkpoint) + ".pt"
+        filename = str(train_cfg.runner.load_run) + "_ite" + str(train_cfg.runner.checkpoint) + ".pt"
         path_pt = os.path.join(path, filename)
         self.to('cpu')
         traced_script_module = torch.jit.script(self)

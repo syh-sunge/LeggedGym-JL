@@ -21,7 +21,9 @@ Action = Tensor  # Shape: (num_envs, num_actions)
 Reward = Tensor  # Shape: (num_envs,)
 EnvIds = Tensor  # Shape: (num_reset_envs,) - integer tensor of environment indices
 
+
 class LeggedRobot(BaseTask):
+    #初始化环境，为神经网络训练做好准备
     def __init__(
         self,
         cfg: LeggedRobotCfg,
@@ -33,23 +35,8 @@ class LeggedRobot(BaseTask):
         
         Parses the configuration, creates the simulation environment (including terrain
         and robot instances), and initializes PyTorch buffers for training.
-        
-        Args:
-            cfg: Environment configuration containing robot, terrain, control, and
-                reward parameters.
-            sim_params: Dictionary of simulation parameters passed to the simulator
-                backend (IsaacGym, Genesis, or IsaacSim).
-            sim_device: Device for running the simulation. Can be 'cuda', 'cpu',
-                or a device ID integer.
-            headless: If True, run without rendering for faster training.
-        
-        Example:
-            >>> cfg = GO2Cfg()
-            >>> sim_params = {"dt": 0.005, "substeps": 1}
-            >>> env = LeggedRobot(cfg, sim_params, "cuda:0", headless=True)
         """
         # === CONFIG VALIDATION ===
-        # Validate config structure - help users debug configuration issues early
         assert hasattr(cfg, 'env'), (
             f"Config missing required 'env' section. "
             f"Check that cfg is a valid LeggedRobotCfg instance. "
@@ -95,7 +82,6 @@ class LeggedRobot(BaseTask):
         super().__init__(self.cfg, sim_params, sim_device, headless)
         
         # === SIMULATOR INITIALIZATION VALIDATION ===
-        # Ensure simulator was initialized correctly
         assert hasattr(self, 'num_envs'), (
             "Simulator initialization failed: 'num_envs' not set. "
             "Check that BaseTask.__init__() was called and simulator created environments."
@@ -115,34 +101,14 @@ class LeggedRobot(BaseTask):
             f"Check simulator initialization."
         )
         
+        # 创建数据缓存区
         self._init_buffers()
+        # 注册所有的reward函数
         self._prepare_reward_function()
         self.init_done = True
 
+    #接收算法生成的动作，驱动g1的电机，返回观测值和奖励
     def step(self, actions: Action) -> Tuple[ObsBuf, ObsBuf | None, Reward, Tensor, Dict[str, Any]]:
-        """Execute one simulation step with the given actions.
-        
-        Applies actions to the robots, advances the physics simulation, then processes
-        observations, rewards, and termination states.
-        
-        Args:
-            actions: Action tensor of shape (num_envs, num_actions) containing
-                target joint positions or torques depending on control mode.
-        
-        Returns:
-            Tuple containing:
-                - obs_buf: Observation buffer of shape (num_envs, obs_dim).
-                - privileged_obs_buf: Privileged observations of shape (num_envs, privileged_obs_dim)
-                    or None if not using asymmetric actor-critic.
-                - rew_buf: Reward buffer of shape (num_envs,).
-                - reset_buf: Reset flags of shape (num_envs,) indicating which environments
-                    need reset.
-                - extras: Dictionary of additional information including episode statistics.
-        
-        Example:
-            >>> actions = torch.zeros(4096, 12, device="cuda")  # 12 DOFs for Go2
-            >>> obs, priv_obs, rew, done, info = env.step(actions)
-        """
         # === ACTION SHAPE VALIDATION ===
         expected_shape = (self.num_envs, self.num_actions)
         assert actions.shape == expected_shape, (
@@ -154,67 +120,48 @@ class LeggedRobot(BaseTask):
             f"Actions must be float32, got {actions.dtype}. "
             f"Convert with: actions = actions.float()"
         )
-        
+
+        #进行动作预处理 将神经网络的输出映射到真实关节
         actions = self._pre_sim_step(actions)
+
+        #simulator.step将动作传给底层的物理引擎，驱动g1的电机
         self.simulator.step(actions)
+
+        # 把“物理状态” → “RL需要的数据”
         self.post_physics_step()
 
         # return clipped obs, clipped states (None), rewards, dones and infos
         clip_obs = self.cfg.normalization.clip_observations
         self.obs_buf = torch.clip(self.obs_buf, -clip_obs, clip_obs)
+        #特权观察值也进行数值截断，将数值严格限制在[-clip_obs, clip_obs]范围内
         if self.privileged_obs_buf is not None:
             self.privileged_obs_buf = torch.clip(
                 self.privileged_obs_buf, -clip_obs, clip_obs)
         return self.obs_buf, self.privileged_obs_buf, self.rew_buf, self.reset_buf, self.extras
 
+    #在物理引擎完成一次动作后调用 负责处理所有的逻辑判断和数据更新
     def post_physics_step(self) -> None:
-        """Process environment state after physics step.
-        
-        Called after each simulation step to update episode counters, check termination
-        conditions, compute rewards, reset terminated environments, and compute new
-        observations. This method orchestrates the RL training loop logic.
-        
-        The execution order is:
-            1. Update episode and step counters
-            2. Process simulator post-physics callbacks
-            3. Run custom callbacks (_post_physics_step_callback)
-            4. Check termination conditions
-            5. Compute rewards
-            6. Reset terminated environments
-            7. Update sensors
-            8. Compute observations
-            9. Draw debug visualizations (if enabled)
-        """
         self.episode_length_buf += 1
         self.common_step_counter += 1
 
-        self.simulator.post_physics_step()
-        self._post_physics_step_callback()
+        #通知底层仿真器完成了一步物理仿真，进行同步更新
+        self.simulator.post_physics_step() 
+        self._post_physics_step_callback()  
 
         # compute observations, rewards, resets, ...
-        self.check_termination()
+        #判别与奖惩
+        self.check_termination() # 检查机器人是否死了
         self.compute_reward()
         env_ids = self.reset_buf.nonzero(as_tuple=False).flatten()
-        self.reset_idx(env_ids)
-        self.simulator.update_sensors()
-        self.compute_observations()  # in some cases a simulation step might be required to refresh some obs (for example body positions)
+        self.reset_idx(env_ids) # 将死掉的机器人重开
+        self.simulator.update_sensors() # 用来生成obs
+        self.compute_observations()  #生成下一帧的输入
         
         if self.debug:
             self.simulator.draw_debug_vis()
 
+    #检查终止条件并且更新缓冲区
     def check_termination(self) -> None:
-        """Check termination conditions and update reset buffer.
-        
-        Evaluates three termination conditions:
-            1. Contact termination: Body contacts with termination bodies exceed threshold.
-            2. Orientation termination: Projected gravity exceeds maximum allowed value.
-            3. Timeout termination: Episode exceeds maximum episode length.
-        
-        Updates the following buffers:
-            - fail_buf: Tracks consecutive failures for graceful termination.
-            - time_out_buf: Indicates episodes that timed out (not actual failures).
-            - reset_buf: Indicates environments needing reset.
-        """
         # if the dim of link_contact_forces is 4, then it has history (IsaacLab). shape [N, T, B, 3] (N: num_envs, T: history length, B: number of links with contact sensors)
         if len(self.simulator.link_contact_forces.shape) == 4:
             self.terminated_bodies_force_norm = torch.max(torch.norm(self.simulator.link_contact_forces[:, :, self.simulator.termination_contact_indices, :], dim=-1), dim=1)[0]
@@ -227,36 +174,19 @@ class LeggedRobot(BaseTask):
             self.feet_force_norm = torch.norm(self.simulator.link_contact_forces[:, self.simulator.feet_contact_indices, :], dim=-1)
             self.feet_max_force_z = self.simulator.link_contact_forces[:, self.simulator.feet_contact_indices, 2]
         fail_buf = torch.any(self.terminated_bodies_force_norm > 10.0, dim=1)
-        # print(f"contact termination: {fail_buf}")
+        
         fail_buf |= self.simulator.projected_gravity[:, 2] > self.cfg.env.max_projected_gravity
-        # print(f"gravity termination: {self.simulator.projected_gravity[:, 2] > self.cfg.env.max_projected_gravity}")
+        
         self.fail_buf += fail_buf
         self.time_out_buf = self.episode_length_buf > self.max_episode_length  # no terminal reward for time-outs
-        # print(f"time out: {self.time_out_buf}")
+        
         self.reset_buf = (
             (self.fail_buf > self.cfg.env.fail_to_terminal_time_s / self.dt)
             | self.time_out_buf
         )
 
+    #更新终止条件并重置缓冲区，为env_ids收尸
     def reset_idx(self, env_ids: EnvIds) -> None:
-        """Reset specified environments to initial states.
-        
-        Performs complete reset of specified environments including:
-            - Curriculum updates (terrain and command curricula if enabled)
-            - Command resampling
-            - DOF state reset
-            - Root state (base position/velocity) reset
-            - Buffer resets (actions, episode length, failure counter)
-            - Episode statistics logging
-        
-        Args:
-            env_ids: Integer tensor of shape (num_reset_envs,) containing indices
-                of environments to reset. Can be empty tensor.
-        
-        Example:
-            >>> env_ids = torch.tensor([0, 5, 10], device="cuda")
-            >>> env.reset_idx(env_ids)
-        """
         if len(env_ids) == 0:
             return
         # update curriculum
@@ -266,12 +196,13 @@ class LeggedRobot(BaseTask):
         if self.cfg.commands.curriculum and (self.common_step_counter % self.max_episode_length ==0):
             self._update_command_curriculum(env_ids)
 
+        #状态重置
         self._resample_commands(env_ids)
         self._reset_dofs(env_ids)
         self._reset_root_states(env_ids)
-        self.simulator.reset_idx(env_ids)
+        self.simulator.reset_idx(env_ids) #将上述重置的数据写入物理仿真引擎
 
-        # reset buffers
+        # reset buffers 重置缓存区
         self.llast_actions[env_ids] = 0.
         self.last_actions[env_ids] = 0.
         self.actions[env_ids] = 0.
@@ -281,6 +212,7 @@ class LeggedRobot(BaseTask):
         self.fail_buf[env_ids] = 0
 
         # fill extras
+        # 数据统计
         self.extras["episode"] = {}
         for key in self.episode_sums.keys():
             self.extras["episode"]['rew_' + key] = torch.mean(
@@ -296,21 +228,10 @@ class LeggedRobot(BaseTask):
         if self.cfg.env.send_timeouts:
             self.extras["time_outs"] = self.time_out_buf
 
+    #计算奖励根据配置中定义的奖励函数和权重计算每个环境的奖励值，并更新奖励缓冲区和累计奖励统计。
     def compute_reward(self) -> None:
-        """Compute rewards for all environments.
-        
-        Iterates through all reward functions with non-zero scales (defined in config),
-        computes each reward term, scales it by dt, and accumulates into the total reward.
-        Optionally clips rewards to positive values and adds termination penalty.
-        
-        The reward structure is defined by cfg.rewards.scales in the configuration.
-        Each reward function must be implemented as a method named _reward_<name>.
-        
-        Updates:
-            - rew_buf: Total reward of shape (num_envs,).
-            - episode_sums: Dictionary tracking cumulative rewards per term.
-        """
-        self.rew_buf[:] = 0.
+        self.rew_buf[:] = 0. # 每一帧都重新计算
+        # 遍历所有的reward项 ：reward = 多个子 reward 的加权和
         for i in range(len(self.reward_functions)):
             name = self.reward_names[i]
             rew = self.reward_functions[i]() * self.reward_scales[name]
@@ -324,52 +245,100 @@ class LeggedRobot(BaseTask):
             ) * self.reward_scales["termination"]
             self.rew_buf += rew
             self.episode_sums["termination"] += rew
+    # def compute_reward(self):
 
+    #     # =========================
+    #     # 初始化
+    #     # =========================
+    #     self.rew_buf[:] = 0.0
+
+    #     obs = self.obs_buf
+
+    #     base_ang_vel = obs[:, 0:3]
+    #     projected_gravity = obs[:, 3:6]
+    #     commands = obs[:, 6:9]
+
+    #     # ⚠️ 目前没有真实速度（临时方案）
+    #     lin_vel_x = commands[:, 0]
+
+    #     actions = obs[:, -12:]
+
+    #     # =========================
+    #     # 1️⃣ tracking（降低权重，避免恒大）
+    #     # =========================
+    #     rew_tracking_lin = torch.exp(-(lin_vel_x - commands[:, 0])**2 / 0.5)
+    #     rew_tracking_ang = torch.exp(-(commands[:, 2] - base_ang_vel[:, 2])**2 / 0.5)
+
+    #     # =========================
+    #     # 2️⃣ forward（核心驱动）
+    #     # =========================
+    #     rew_forward = lin_vel_x
+
+    #     # 停着惩罚（加强）
+    #     rew_stand = (torch.abs(lin_vel_x) < 0.1).float() * (-0.5)
+
+    #     # =========================
+    #     # 3️⃣ 姿态（加强约束）
+    #     # =========================
+    #     rew_orientation = -torch.sum(projected_gravity[:, :2]**2, dim=1)
+
+    #     # =========================
+    #     # 4️⃣ 平滑（更重要）
+    #     # =========================
+    #     rew_action_rate = -torch.sum((actions - self.last_actions)**2, dim=1)
+
+    #     # =========================
+    #     # 5️⃣ torque（加强）
+    #     # =========================
+    #     if hasattr(self, "torques"):
+    #         rew_torques = -torch.sum(self.torques**2, dim=1)
+    #     else:
+    #         rew_torques = 0.0
+
+    #     # =========================
+    #     # 🔥 汇总（重新平衡）
+    #     # =========================
+    #     self.rew_buf += 1.0 * rew_tracking_lin
+    #     self.rew_buf += 0.3 * rew_tracking_ang
+    #     self.rew_buf += 0.5 * rew_forward
+
+    #     self.rew_buf += 2.0 * rew_stand   # ❗ 强惩罚停着
+
+    #     self.rew_buf += 0.5 * rew_orientation
+
+    #     self.rew_buf += -0.01 * rew_action_rate
+    #     self.rew_buf += -0.0005 * rew_torques
+
+    #     # =========================
+    #     # 🔥 关键：归一化（避免reward过大）
+    #     # =========================
+    #     self.rew_buf /= 3.0
+
+    #     return self.rew_buf
+
+
+    # 感知系统 ：负责把物理引擎中的复杂的原始数据转换为神经网络可以理解的特征向量（生成obs）
     def compute_observations(self) -> None:
-        """Compute observations for all environments.
-        
-        Constructs observation tensors from simulator states and applies normalization
-        scales. The default observation includes:
-            - Base linear velocity (3): scaled by obs_scales.lin_vel
-            - Projected gravity (3): body z-axis in world frame
-            - Base angular velocity (3): scaled by obs_scales.ang_vel
-            - Commands (3): linear x, linear y, angular yaw velocities
-            - DOF positions (num_dofs): deviation from default, scaled
-            - DOF velocities (num_dofs): scaled by obs_scales.dof_vel
-            - Actions (num_actions): previous action for history
-        
-        Optionally adds:
-            - Height measurements: if cfg.terrain.measure_heights is True
-            - Observation noise: if cfg.noise.add_noise is True
-            - Privileged observations: if using asymmetric actor-critic
-        
-        Updates:
-            - obs_buf: Observation buffer of shape (num_envs, obs_dim).
-            - privileged_obs_buf: Privileged observations of shape (num_envs, privileged_obs_dim)
-                or None if not using asymmetric actor-critic.
-        """
-        self.obs_buf = torch.cat((self.simulator.base_lin_vel * self.obs_scales.lin_vel,                    # 3
-                                    self.simulator.projected_gravity,                                         # 3
-                                    self.simulator.base_ang_vel * self.obs_scales.ang_vel,                   # 3
-                                    self.commands[:, :3] * self.commands_scale,                   # 3
+        # 普通观测：机器人通过传感器可以获得的数据
+        self.obs_buf = torch.cat((self.simulator.base_lin_vel * self.obs_scales.lin_vel,                    # 3 基座线速度
+                                    self.simulator.projected_gravity,                                         # 3 重力投影
+                                    self.simulator.base_ang_vel * self.obs_scales.ang_vel,                   # 3 基座角速度
+                                    self.commands[:, :3] * self.commands_scale,                   # 3 命令：用户期望的x速度 y速度和偏航角速度
                                     (self.simulator.dof_pos - self.simulator.default_dof_pos) 
-                                      * self.obs_scales.dof_pos, # num_dofs
-                                    self.simulator.dof_vel * self.obs_scales.dof_vel,                         # num_dofs
-                                    self.actions                                                    # num_actions
+                                      * self.obs_scales.dof_pos, # num_dofs 关节位置相对于默认位置的偏差
+                                    self.simulator.dof_vel * self.obs_scales.dof_vel,                         # num_dofs 关节速度
+                                    self.actions                                                    # num_actions 上一次动作
                                     ), dim=-1)
-        # add perceptive inputs if not blind
+        # 高度采样
         if self.cfg.terrain.measure_heights:
             heights = torch.clip(self.simulator.base_pos[:, 2].unsqueeze(
                 1) - 0.5 - self.simulator.measured_heights, -1, 1.) * self.obs_scales.height_measurements
             self.obs_buf = torch.cat((self.obs_buf, heights), dim=-1)
 
         # === OBSERVATION BUFFER VALIDATION ===
-        # Ensure observation buffer matches expected size
         assert self.obs_buf.shape[1] == self.num_obs, (
             f"Observation buffer size mismatch: expected {self.num_obs}, got {self.obs_buf.shape[1]}. "
             f"Check compute_observations() implementation matches cfg.env.num_observations. "
-            f"Observation components: base_lin_vel(3) + gravity(3) + base_ang_vel(3) + commands(3) + "
-            f"dof_pos({self.num_actions}) + dof_vel({self.num_actions}) + actions({self.num_actions})"
         )
 
         # add noise if needed
@@ -377,6 +346,7 @@ class LeggedRobot(BaseTask):
             self.obs_buf += (2 * torch.rand_like(self.obs_buf) - \
                              1) * self.noise_scale_vec
 
+        # 特权观测
         if self.num_privileged_obs is not None:
             self.privileged_obs_buf = torch.cat(
                 (
@@ -396,39 +366,26 @@ class LeggedRobot(BaseTask):
                 ),
                 dim=-1,
             )
-            # add perceptive inputs if not blind
             if self.cfg.terrain.measure_heights:
                 heights = torch.clip(self.simulator.base_pos[:, 2].unsqueeze(
                     1) - 0.5 - self.simulator.measured_heights, -1, 1.) * self.obs_scales.height_measurements
                 self.privileged_obs_buf = torch.cat((self.privileged_obs_buf, heights), dim=-1)
 
     def set_viewer_camera(self, pos: np.ndarray, lookat: np.ndarray) -> None:
-        """Set viewer camera position and orientation.
-        
-        Args:
-            pos: Camera position in world frame as numpy array of shape (3,).
-            lookat: Point to look at in world frame as numpy array of shape (3,).
-        
-        Example:
-            >>> pos = np.array([2.0, 0.0, 1.0])
-            >>> lookat = np.array([0.0, 0.0, 0.5])
-            >>> env.set_viewer_camera(pos, lookat)
-        """
         self.simulator.set_viewer_camera(eye=pos, target=lookat)
 
     # ------------- Callbacks (Protected Function) --------------
     
     def _pre_sim_step(self, actions: Action) -> Action:
-        """ Callback called at the beginning of the step function, before stepping the simulation
-        """
+        # 动作裁减：将神经网络输出的动作限制在一定范围内
         clip_actions = self.cfg.normalization.clip_actions
         actions = torch.clip(
             actions, -clip_actions, clip_actions).to(self.device)
+        
         # update history of actions
         self.llast_actions[:] = self.last_actions[:]
         self.last_actions[:] = self.actions[:]
         self.actions[:] = actions[:]
-        # during training, the camera follows the first environment
         if not self.debug and not self.headless:
             pos = self.simulator.base_pos[0].cpu().numpy() + np.array(self.cfg.viewer.pos)
             lookat = self.simulator.base_pos[0].cpu().numpy() + np.array(self.cfg.viewer.lookat)
@@ -437,20 +394,11 @@ class LeggedRobot(BaseTask):
         return actions
     
     def _update_terrain_curriculum(self, env_ids: EnvIds) -> None:
-        """ Implements the game-inspired curriculum.
-
-        Args:
-            env_ids: ids of environments being reset
-        """
-        # Implement Terrain curriculum
         if not self.init_done:
-            # don't change on initial reset
             return
         distance = torch.norm(
             self.simulator.base_pos[env_ids, :2] - self.simulator.env_origins[env_ids, :2], dim=1)
-        # robots that walked far enough progress to harder terains
         move_up = distance > self.simulator._terrain.env_length / 2
-        # robots that walked less than half of their required distance go to simpler terrains
         move_down = (distance < torch.norm(
             self.commands[env_ids, :2], dim=1)*self.max_episode_length_s*0.5) * ~move_up
         
@@ -466,19 +414,15 @@ class LeggedRobot(BaseTask):
         self.simulator.reset_dofs(env_ids, dof_pos, dof_vel)
     
     def _reset_root_states(self, env_ids: EnvIds) -> None:
-        # base pos
         if self.simulator.custom_origins:
             base_pos = self.simulator.base_init_pos.reshape(1, -1).repeat(len(env_ids), 1)
             base_pos += self.simulator.env_origins[env_ids]
-            base_pos[:, :2] += torch_rand_float(-0.5, 0.5, (len(env_ids), 2), device=self.device) # xy position within 1m of the center
+            base_pos[:, :2] += torch_rand_float(-0.5, 0.5, (len(env_ids), 2), device=self.device) 
         else:
             base_pos = self.simulator.base_init_pos.reshape(1, -1).repeat(len(env_ids), 1)
             base_pos += self.simulator.env_origins[env_ids]
-        # base quat
         base_quat = self.simulator.base_init_quat.reshape(1, -1).repeat(len(env_ids), 1)
-        # base lin vel
         base_lin_vel = torch_rand_float(-0.5, 0.5, (len(env_ids), 3), self.device)
-        # base ang vel
         base_ang_vel = torch_rand_float(-0.5, 0.5, (len(env_ids), 3), self.device)
         self.simulator.reset_root_states(env_ids, 
                                          base_pos, 
@@ -487,9 +431,6 @@ class LeggedRobot(BaseTask):
                                          base_ang_vel)
 
     def _post_physics_step_callback(self) -> None:
-        """ Callback called before computing terminations, rewards, and observations
-            Default behaviour: Compute ang vel command based on target and heading, compute measured terrain heights and randomly push robots
-        """
         env_ids = (self.episode_length_buf % int(self.cfg.commands.resampling_time / self.dt) == 0).nonzero(as_tuple=False).flatten()
         self._resample_commands(env_ids)
         if self.cfg.commands.heading_command:
@@ -501,17 +442,10 @@ class LeggedRobot(BaseTask):
 
         if self.cfg.domain_rand.push_robots and (self.common_step_counter % self.cfg.domain_rand.push_interval == 0):
             self.simulator.push_robots()
-            # print(f"pushing robots")
         if self.cfg.domain_rand.push_links and (self.common_step_counter % self.cfg.domain_rand.push_links_interval == 0):
             self.simulator.push_links()
-            # print(f"pushing links")
-        
+    
     def _resample_commands(self, env_ids: EnvIds) -> None:
-        """ Randommly select commands of some environments
-
-        Args:
-            env_ids: Environments ids for which new commands are needed
-        """
         self.commands[env_ids, 0] = torch_rand_float(
             self.command_ranges["lin_vel_x"][0], self.command_ranges["lin_vel_x"][1], (len(env_ids),1), self.device).squeeze(1)
         self.commands[env_ids, 1] = torch_rand_float(
@@ -522,19 +456,12 @@ class LeggedRobot(BaseTask):
             self.commands[env_ids, 2] = torch_rand_float(self.command_ranges["ang_vel_yaw"][0], self.command_ranges["ang_vel_yaw"][1], (len(env_ids), 1), device=self.device).squeeze(1)
         
         if np.random.rand() < self.cfg.commands.zero_cmd_prob:
-            self.commands[env_ids, :3] *= 0.0  # set command to zero with some probability, to encourage the robot to learn to stand still
+            self.commands[env_ids, :3] *= 0.0  
         
-        # set small commands to zero
         self.commands[env_ids, :3] *= (torch.norm(
             self.commands[env_ids, :3], dim=1) > 0.2).unsqueeze(1)
 
     def _update_command_curriculum(self, env_ids: EnvIds) -> None:
-        """ Implements a curriculum of increasing commands
-
-        Args:
-            env_ids: ids of environments being reset
-        """
-        # If the tracking reward is above 80% of the maximum, increase the range of commands
         if torch.mean(self.episode_sums["tracking_lin_vel"][env_ids]) / self.max_episode_length > \
                 self.cfg.commands.curriculum_threshold * self.reward_scales["tracking_lin_vel"]:
             self.command_ranges["lin_vel_x"][0] = np.clip(
@@ -543,12 +470,6 @@ class LeggedRobot(BaseTask):
                 self.command_ranges["lin_vel_x"][1] + 0.5, 0., self.cfg.commands.max_curriculum)
 
     def _get_noise_scale_vec(self) -> Tensor:
-        """ Sets a vector used to scale the noise added to the observations.
-            [NOTE]: Must be adapted when changing the observations structure
-
-        Returns:
-            Vector of scales used to multiply a uniform distribution in [-1, 1]
-        """
         noise_vec = torch.zeros_like(self.obs_buf[0])
         self.add_noise = self.cfg.noise.add_noise
         noise_scales = self.cfg.noise.noise_scales
@@ -570,8 +491,6 @@ class LeggedRobot(BaseTask):
 
     # ----------------------------------------
     def _init_buffers(self) -> None:
-        """ Initialize torch tensors which will contain simulation states and processed quantities
-        """
         self.common_step_counter = 0
         self.extras = {}
         self.noise_scale_vec = self._get_noise_scale_vec()
@@ -581,11 +500,8 @@ class LeggedRobot(BaseTask):
         self.forward_vec[:, 0] = 1.0
         self.fail_buf = torch.zeros(self.num_envs, dtype=torch.long, device=self.device, requires_grad=False)
         
-        # === COMMAND BUFFER VALIDATION ===
         assert hasattr(self.cfg.commands, 'num_commands'), (
             f"Config.commands missing 'num_commands'. "
-            f"Required for command buffer allocation. "
-            f"Add: cfg.commands.num_commands = 4"
         )
         self.commands = torch.zeros(
             (self.num_envs, self.cfg.commands.num_commands), device=self.device, dtype=torch.float)
@@ -593,39 +509,26 @@ class LeggedRobot(BaseTask):
                                            device=self.device, dtype=torch.float,
                                            requires_grad=False)
         
-        # === ACTION BUFFER VALIDATION ===
         self.actions = torch.zeros(
             (self.num_envs, self.num_actions), device=self.device, dtype=torch.float)
         self.last_actions = torch.zeros_like(self.actions)
-        self.llast_actions = torch.zeros(self.num_envs, self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)  # last last actions
+        self.llast_actions = torch.zeros(self.num_envs, self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)  
         
-        # === FEET INDICES VALIDATION ===
         assert hasattr(self.simulator, 'feet_indices'), (
-            "Simulator missing 'feet_indices' attribute. "
-            "This attribute should be set during simulator initialization to identify foot bodies. "
-            "Check your simulator implementation."
+            "Simulator missing 'feet_indices' attribute."
         )
         assert len(self.simulator.feet_indices) > 0, (
             f"Simulator.feet_indices is empty. "
-            f"Expected at least one foot index for contact detection. "
-            f"Check robot URDF configuration and simulator setup."
         )
         self.feet_air_time = torch.zeros(
             (self.num_envs, len(self.simulator.feet_indices)), device=self.device, dtype=torch.float)
         self.last_contacts = torch.zeros((self.num_envs, len(self.simulator.feet_indices)), device=self.device, dtype=torch.int)
 
     def _prepare_reward_function(self) -> None:
-        """ Prepares a list of reward functions, whcih will be called to compute the total reward.
-            Looks for self._reward_<REWARD_NAME>, where <REWARD_NAME> are names of all non zero reward scales in the cfg.
-        """
-        # === REWARD SCALES VALIDATION ===
         assert len(self.reward_scales) > 0, (
             "No reward scales defined in config. "
-            "Add at least one reward scale in cfg.rewards.scales, e.g.: "
-            "cfg.rewards.scales.tracking_lin_vel = 1.0"
         )
         
-        # remove zero scales + multiply non-zero ones by dt
         for key in list(self.reward_scales.keys()):
             scale = self.reward_scales[key]
             if scale ==0:
@@ -633,7 +536,6 @@ class LeggedRobot(BaseTask):
             else:
                 self.reward_scales[key] *= self.dt
         
-        # prepare list of functions
         self.reward_functions = []
         self.reward_names = []
         for name, scale in self.reward_scales.items():
@@ -642,52 +544,24 @@ class LeggedRobot(BaseTask):
             self.reward_names.append(name)
             method_name = '_reward_' + name
             
-            # === REWARD FUNCTION VALIDATION ===
             assert hasattr(self, method_name), (
-                f"Reward function '{method_name}' not found for reward scale '{name}'. "
-                f"You must implement a method '_reward_{name}()' that returns a tensor of shape (num_envs,). "
-                f"Either implement the method or remove '{name}' from cfg.rewards.scales."
+                f"Reward function '{method_name}' not found for reward scale '{name}'."
             )
             self.reward_functions.append(getattr(self, method_name))
 
-        # reward episode sums
         self.episode_sums = {name: torch.zeros(self.num_envs, dtype=torch.float, device=self.device, requires_grad=False)
                              for name in self.reward_scales.keys()}
 
     def _parse_cfg(self, cfg: LeggedRobotCfg) -> None:
-        # === SIMULATION TIMING VALIDATION ===
-        assert hasattr(cfg, 'sim'), (
-            "Config missing 'sim' section. "
-            "Required for simulation timing. "
-            "Add: cfg.sim.dt = 0.005"
-        )
-        assert hasattr(cfg.sim, 'dt'), (
-            "Config.sim missing 'dt'. "
-            "Required for simulation timestep. "
-            "Add: cfg.sim.dt = 0.005"
-        )
-        assert hasattr(cfg, 'control'), (
-            "Config missing 'control' section. "
-            "Required for control timing. "
-            "Add: cfg.control.decimation = 4"
-        )
-        assert hasattr(cfg.control, 'decimation'), (
-            "Config.control missing 'decimation'. "
-            "Required for control frequency. "
-            "Add: cfg.control.decimation = 4"
-        )
-        assert cfg.sim.dt > 0, (
-            f"Config.sim.dt must be positive, got {cfg.sim.dt}. "
-            f"Typical values: 0.005 (5ms) to 0.02 (20ms)."
-        )
-        assert cfg.control.decimation >= 1, (
-            f"Config.control.decimation must be >= 1, got {cfg.control.decimation}. "
-            f"This determines how many simulation steps per control step."
-        )
+        assert hasattr(cfg, 'sim')
+        assert hasattr(cfg.sim, 'dt')
+        assert hasattr(cfg, 'control')
+        assert hasattr(cfg.control, 'decimation')
+        assert cfg.sim.dt > 0
+        assert cfg.control.decimation >= 1
         
         self.dt = self.cfg.sim.dt * self.cfg.control.decimation
         self.debug = self.cfg.env.debug
-        # use self-implemented pd controller
         self.obs_scales = self.cfg.normalization.obs_scales
         self.reward_scales = class_to_dict(self.cfg.rewards.scales)
         self.command_ranges = class_to_dict(self.cfg.commands.ranges)
@@ -701,129 +575,106 @@ class LeggedRobot(BaseTask):
         
     # ------------ reward functions----------------
     def _reward_lin_vel_z(self) -> Reward:
-        # Penalize z axis base linear velocity
         return torch.square(self.simulator.base_lin_vel[:, 2])
 
     def _reward_ang_vel_xy(self) -> Reward:
-        # Penalize xy axes base angular velocity
         return torch.sum(torch.square(self.simulator.base_ang_vel[:, :2]), dim=1)
 
     def _reward_orientation(self) -> Reward:
-        # Penalize non flat base orientation
         return torch.sum(torch.square(self.simulator.projected_gravity[:, :2]), dim=1)
 
     def _reward_base_height(self) -> Reward:
-        # Penalize base height away from target
         base_height = torch.mean(self.simulator.base_pos[:, 2].unsqueeze(
             1) - self.simulator.measured_heights, dim=1)
-        # print(f"base height: {base_height}")
         rew = torch.square(base_height - self.cfg.rewards.base_height_target)
         return rew
 
     def _reward_torques(self) -> Reward:
-        # Penalize torques
         return torch.sum(torch.square(self.simulator.torques), dim=1)
 
     def _reward_dof_vel(self) -> Reward:
-        # Penalize dof velocities
         return torch.sum(torch.square(self.simulator.dof_vel), dim=1)
     
     def _reward_dof_power(self) -> Reward:
-        # Penalize power consumption
         return torch.sum(torch.abs(self.simulator.torques * self.simulator.dof_vel), dim=1)
 
     def _reward_dof_acc(self) -> Reward:
-        # Penalize dof accelerations
         return torch.sum(torch.square((self.simulator.last_dof_vel - 
                                        self.simulator.dof_vel) / self.dt), dim=1)
 
     def _reward_action_rate(self) -> Reward:
-        # Penalize changes in actions
         return torch.sum(torch.square(self.last_actions - self.actions), dim=1)
 
     def _reward_action_smoothness(self) -> Reward:
-        # Penalize action smoothness
         action_smoothness_cost = torch.sum(torch.square(
             self.actions - 2*self.last_actions + self.llast_actions), dim=-1)
         return action_smoothness_cost
 
     def _reward_collision(self) -> Reward:
-        # Penalize collisions on selected bodies
-        # print(f"contacts: {(torch.norm(self.simulator.link_contact_forces[0, self.simulator.penalized_contact_indices, :], dim=-1) > 0.1)}")
         rew = torch.sum(1.*(self.penalized_bodies_force_norm > 10.0), dim=1)
-        # print(f"collision reward: {rew[0]}")
         return rew
 
     def _reward_termination(self) -> Reward:
-        # Terminal reward / penalty
         return self.reset_buf * ~self.time_out_buf
 
     def _reward_dof_pos_limits(self) -> Reward:
-        # Penalize dof positions too close to the limit
-        out_of_limits = -(self.simulator.dof_pos - self.simulator.dof_pos_limits[:, 0]).clip(max=0.)  # lower limit
+        out_of_limits = -(self.simulator.dof_pos - self.simulator.dof_pos_limits[:, 0]).clip(max=0.)  
         out_of_limits += (self.simulator.dof_pos - self.simulator.dof_pos_limits[:, 1]).clip(min=0.)
         return torch.sum(out_of_limits, dim=1)
 
-    # def _reward_dof_vel_limits(self) -> Reward:
-    #     # Penalize dof velocities too close to the limit
-    #     # clip to max error = 1 rad/s per joint to avoid huge penalties
-    #     return torch.sum((torch.abs(self.simulator.torques) - self.simulator.torques_limits*self.cfg.rewards.soft_dof_vel_limit).clip(min=0., max=1.), dim=1)
-
     def _reward_torque_limits(self) -> Reward:
-        # penalize torques too close to the limit
         return torch.sum((torch.abs(self.simulator.torques) - self.torque_limits*self.cfg.rewards.soft_torque_limit).clip(min=0.), dim=1)
 
     def _reward_tracking_lin_vel(self) -> Reward:
-        # Tracking of linear velocity commands (xy axes)
         lin_vel_error = torch.sum(torch.square(
             self.commands[:, :2] - self.simulator.base_lin_vel[:, :2]), dim=1)
         return torch.exp(-lin_vel_error/self.cfg.rewards.tracking_sigma)
 
     def _reward_tracking_ang_vel(self) -> Reward:
-        # Tracking of angular velocity commands (yaw)
         ang_vel_error = torch.square(
             self.commands[:, 2] - self.simulator.base_ang_vel[:, 2])
         return torch.exp(-ang_vel_error/self.cfg.rewards.tracking_sigma)
 
     def _reward_feet_air_time(self) -> Reward:
-        # Reward long steps
         contact = self.feet_max_force_z > 10.
         contact_filt = torch.logical_or(contact, self.last_contacts)
         self.last_contacts = contact
         first_contact = (self.feet_air_time > 0.) * contact_filt
         self.feet_air_time += self.dt
-        rew_airTime = torch.sum((self.feet_air_time - 0.3) * first_contact, dim=1)  # reward only on first contact with the ground
-        rew_airTime *= torch.norm(self.commands[:, :2], dim=1) > 0.2  # no reward for zero command
+        rew_airTime = torch.sum((self.feet_air_time - self.cfg.rewards.feet_air_time_threshold) * first_contact, dim=1)
+        rew_airTime *= torch.norm(self.commands[:, :2], dim=1) > 0.2
         self.feet_air_time *= ~contact_filt
         return rew_airTime
 
+    def _reward_feet_swing_height(self) -> Reward:
+        contacts = self.feet_max_force_z > 10.0
+        swing_mask = ~contacts
+        foot_height_error = torch.clip(
+            self.cfg.rewards.feet_swing_height_target -
+            self.simulator.feet_pos[:, :, 2], min=0.
+        )
+        return torch.sum(foot_height_error * swing_mask, dim=1)
+
     def _reward_dof_vel_stand_still(self) -> Reward:
-        # Penalize motion at zero commands
         return torch.sum(torch.abs(self.simulator.dof_vel), dim=1) * (torch.norm(self.commands[:, :3], dim=1) < 0.2)
 
     def _reward_dof_pos_stand_still(self) -> Reward:
-        # Penalize position deviation at zero commands
         return torch.sum(torch.square(self.simulator.dof_pos - self.simulator.default_dof_pos), dim=1) * (torch.norm(self.commands[:, :3], dim=1) < 0.2)
     
     def _reward_feet_contact_stand_still(self) -> Reward:
-        # Encourage feet contact with the ground at zero commands
         contacts = self.feet_max_force_z > 10.0
         full_contact = torch.sum(1.*contacts, dim=1)==len(self.simulator.feet_contact_indices)
         return 1.0 * full_contact * (torch.norm(self.commands[:, :3], dim=1) < 0.2)
     
     def _reward_dof_close_to_default(self) -> Reward:
-        # Penalize dof position deviation from default
         return torch.sum(torch.square(self.simulator.dof_pos - self.simulator.default_dof_pos), dim=1)
     
     def _reward_dof_close_to_default_stand_still(self) -> Reward:
-        # Penalize dof position deviation from default at zero commands
         return torch.sum(torch.square(self.simulator.dof_pos - self.simulator.default_dof_pos), dim=1) \
                 * (torch.norm(self.commands[:, :3], dim=1) < 0.2)
 
     def _reward_foot_clearance(self) -> Reward:
-        # Encourage feet to be close to desired height while swinging
         foot_vel_xy_norm = torch.norm(self.simulator.feet_vel[:, :, :2], dim=-1)
-        # print(f"feet pos: {self.simulator.feet_pos[:, :, 2]}")
         clearance_error = torch.sum(
             foot_vel_xy_norm * torch.square(
                 self.simulator.feet_pos[:, :, 2] -
@@ -849,26 +700,21 @@ class LeggedRobot(BaseTask):
             self.num_envs, dtype=torch.float, device=self.device, requires_grad=False)
     
     def _reward_foot_acc(self) -> Reward:
-        # reward for foot acceleration
         foot_acc = (self.simulator.feet_vel - self.simulator.last_feet_vel) / self.dt
         return torch.sum(torch.square(foot_acc), dim=(1, 2))
     
     def _reward_feet_slip(self) -> Reward:
-        # penalize foot slip when in contact with the ground
         foot_vel_xy_norm = torch.norm(self.simulator.feet_vel[:, :, :2], dim=-1)
         contacts = self.feet_max_force_z > 10.0
         slip_penalty = torch.sum(foot_vel_xy_norm * contacts, dim=1)
         return slip_penalty
     
     def _reward_no_fly(self) -> Reward:
-        # Encourage only one foot in the air at a time
         contacts = self.feet_max_force_z > 10.0
         single_contact = torch.sum(1.*contacts, dim=1)==1
         return 1.*single_contact
     
     def _reward_feet_stumble(self):
-        # Penalize feet hitting vertical surfaces
-        # if the dim of link_contact_forces is 4. It has history, shape is (num_envs, history_length, num_links, 3)
         if len(self.simulator.link_contact_forces.shape) == 4:
             feet_max_norm_xy = torch.max(torch.norm(self.simulator.link_contact_forces[:, :, self.simulator.feet_contact_indices, :2], dim=-1), dim=1)[0]
             feet_max_force_z = torch.max(torch.abs(self.simulator.link_contact_forces[:, :, self.simulator.feet_contact_indices, 2]), dim=1)[0]
@@ -878,3 +724,21 @@ class LeggedRobot(BaseTask):
 
         rew = torch.any(feet_max_norm_xy > 4 *feet_max_force_z, dim=1)
         return rew.float()
+    
+    # =====================================================================
+    # [修复] 新加的奖励函数：惩罚脚部接触力过大（修复了提取接触力的变量名）
+    # =====================================================================
+    def _reward_feet_contact_forces(self):
+        # 必须使用 self.simulator.link_contact_forces
+        if len(self.simulator.link_contact_forces.shape) == 4:
+            foot_forces = torch.max(torch.norm(self.simulator.link_contact_forces[:, :, self.simulator.feet_contact_indices, :], dim=-1), dim=1)[0]
+        else:
+            foot_forces = torch.norm(self.simulator.link_contact_forces[:, self.simulator.feet_contact_indices, :], dim=-1)
+        
+        # 设定一个安全阈值
+        max_force_limit = 300.0
+        
+        # 截断，只惩罚超出红线的部分
+        excess_force = torch.clip(foot_forces - max_force_limit, min=0.)
+        
+        return torch.sum(excess_force, dim=1)

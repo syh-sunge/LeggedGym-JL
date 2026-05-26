@@ -80,7 +80,7 @@ class G1DeepMimicCfgPPO(LeggedRobotCfgPPO):
         
     class runner(LeggedRobotCfgPPO.runner):
         num_steps_per_env = 32
-        max_iterations = 3000
+        max_iterations = 50000
         run_name = f'g1_deepmimic_{SIMULATOR}'
         experiment_name = 'g1_deepmimic'
         save_interval = 500
